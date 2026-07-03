@@ -11,6 +11,7 @@ from threadline_source.git_state import (
     get_untracked_files,
     is_dirty,
 )
+from threadline_source.parser import parse_python_file
 
 app = typer.Typer(
     name="threadline-source",
@@ -23,7 +24,6 @@ def status(
     path: Path = typer.Argument(
         Path("."),
         help="Project path. Defaults to the current directory.",
-        no_args_is_help=True,
     ),
 ) -> None:
 
@@ -82,3 +82,27 @@ def watch(
     ),
 ) -> None:
     typer.echo("Watch command is not implemented yet.")
+
+
+@app.command()
+def parse(
+    path: Path = typer.Argument(
+        ...,
+        help="Python file path to parse.",
+    ),
+) -> None:
+    if not path.exists():
+        typer.echo(f"File does not exist: {path}", err=True)
+        raise typer.Exit(code=1)
+
+    if not path.is_file():
+        typer.echo(f"Path is not a file: {path}", err=True)
+        raise typer.Exit(code=1)
+
+    if path.suffix != ".py":
+        typer.echo(f"Only .py files are supported for now: {path}", err=True)
+        raise typer.Exit(code=1)
+
+    parsed_file = parse_python_file(path)
+
+    typer.echo(parsed_file.model_dump_json(indent=2))
