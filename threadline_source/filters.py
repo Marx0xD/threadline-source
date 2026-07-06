@@ -20,6 +20,9 @@ IGNORED_DIR_NAMES = {
     ".next",
     ".turbo",
     "coverage",
+    "tests",
+    "test",
+    "__tests__",
 }
 
 

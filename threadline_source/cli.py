@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import typer
@@ -11,6 +12,7 @@ from threadline_source.git_state import (
     get_untracked_files,
     is_dirty,
 )
+from threadline_source.indexer import index_project
 from threadline_source.parser import parse_python_file
 
 app = typer.Typer(
@@ -68,10 +70,18 @@ def status(
 def index(
     path: Path = typer.Argument(
         Path("."),
-        help="Project path. Defaults to the current directory.",
+        help="Path inside the Git repo to index.",
     ),
 ) -> None:
-    typer.echo("Index command is not implemented yet.")
+    """
+    Index relevant source files in the current Git repo and print the source index.
+    """
+
+    repo_root = get_repo_root(path)
+
+    indexed_files = index_project(repo_root)
+
+    typer.echo(json.dumps(indexed_files, indent=2))
 
 
 @app.command()
