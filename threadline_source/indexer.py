@@ -1,7 +1,10 @@
 from pathlib import Path
 from typing import Any
 
-from threadline_source.filters import is_relevant_source_file
+from threadline_source.filters import (
+    get_git_ignored_source_filter_set,
+    is_relevant_non_ignored_source_file,
+)
 from threadline_source.hashing import hash_file
 from threadline_source.parser import parse_python_file
 from threadline_source.schemas import ParsedSourceFile
@@ -18,18 +21,23 @@ def index_project(repo_root: Path) -> list[dict[str, Any]]:
     """
     indexed_files: list[dict[str, Any]] = []
     repo_root = repo_root.resolve()
-    for file_path in discover_source_files(repo_root=repo_root):
+    ignored_files = get_git_ignored_source_filter_set(repo_root)
+    for file_path in discover_source_files(
+        repo_root=repo_root, ignored_files=ignored_files
+    ):
         indexed_files.append(index_source_file(repo_root=repo_root, path=file_path))
 
     return indexed_files
 
 
-def discover_source_files(repo_root: Path) -> list[Path]:
+def discover_source_files(
+    repo_root: Path, ignored_files: set[str] | None = None
+) -> list[Path]:
     """
     Walk repo_root and return relevant source files.
 
     Should use:
-    - is_relevant_source_file(path)
+    - is_relevant_non_ignored_source_file(path, repo_root, ignored_files)
     """
 
     root = repo_root.resolve()
@@ -38,7 +46,9 @@ def discover_source_files(repo_root: Path) -> list[Path]:
     for path in root.rglob("*"):
         if not path.is_file():
             continue
-        if not is_relevant_source_file(path=path):
+        if not is_relevant_non_ignored_source_file(
+            path=path, repo_root=root, ignored_files=ignored_files
+        ):
             continue
         source_files.append(path)
     return sorted(source_files)

@@ -14,6 +14,7 @@ from threadline_source.git_state import (
 )
 from threadline_source.indexer import index_project
 from threadline_source.parser import parse_python_file
+from threadline_source.watcher import watch_project
 
 app = typer.Typer(
     name="threadline-source",
@@ -90,8 +91,42 @@ def watch(
         Path("."),
         help="Project path. Defaults to the current directory.",
     ),
+    project_key: str = typer.Option(
+        ...,
+        "--project-key",
+        "-k",
+        envvar="THREADLINE_PROJECT_KEY",
+        help="Threadline project ingestion key.",
+    ),
 ) -> None:
-    typer.echo("Watch command is not implemented yet.")
+    """
+    Watch relevant source files and rebuild the source snapshot on change.
+    """
+
+    try:
+        repo_root = get_repo_root(path.resolve())
+    except GitCommandError as exc:
+        typer.echo("Threadline Source requires a Git repository.", err=True)
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+
+    typer.echo("Threadline Source watcher started.")
+    typer.echo(f"Repo root: {repo_root}")
+    typer.echo("Watching for source file changes...")
+    typer.echo("Press Ctrl+C to stop.")
+    typer.echo(f"project_key:{project_key}")
+
+    def on_snapshot(snapshot: dict) -> None:
+        typer.echo(json.dumps(snapshot, indent=4))
+        typer.echo("")
+        typer.echo("Source snapshot rebuilt.")
+        typer.echo(f"Snapshot hash: {snapshot['snapshot_hash']}")
+        typer.echo(f"Files indexed: {len(snapshot['files'])}")
+
+    watch_project(
+        repo_root=repo_root,
+        on_snapshot=on_snapshot,
+    )
 
 
 @app.command()

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from threadline_source.git_state import get_ignored_files, is_git_ignored
+
 SOURCE_EXTENSIONS = {
     ".py",
 }
@@ -81,6 +83,34 @@ def is_relevant_source_file(path: str | Path) -> bool:
         return False
 
     return True
+
+
+def get_git_ignored_source_filter_set(repo_root: str | Path) -> set[str]:
+    return get_ignored_files(Path(repo_root).resolve())
+
+
+def is_relevant_non_ignored_source_file(
+    path: str | Path,
+    repo_root: str | Path,
+    ignored_files: set[str] | None = None,
+) -> bool:
+    if not is_relevant_source_file(path):
+        return False
+
+    root = Path(repo_root).resolve()
+    candidate = Path(path).resolve()
+
+    try:
+        relative_path = candidate.relative_to(root)
+    except ValueError:
+        return False
+
+    relative_path_string = relative_path.as_posix()
+
+    if ignored_files is not None:
+        return relative_path_string not in ignored_files
+
+    return not is_git_ignored(repo_root=root, path=candidate)
 
 
 def filter_relevant_source_files(paths: list[str]) -> list[str]:
