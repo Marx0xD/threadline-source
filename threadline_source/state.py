@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from copy import deepcopy
 from pathlib import Path
@@ -187,12 +188,39 @@ class SourceStateStore:
                 state_file.flush()
                 os.fsync(state_file.fileno())
             os.replace(temporary_path, self.path)
-
-            directory_fd = os.open(self.state_dir, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            _fsync_directory(self.state_dir)
         finally:
             if temporary_path.exists():
                 temporary_path.unlink()
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Fsync a directory unless the platform does not support doing so."""
+    if os.name == "nt":
+        return
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+
+    try:
+        directory_fd = os.open(directory, flags)
+    except OSError as exc:
+        if exc.errno in _UNSUPPORTED_DIRECTORY_FSYNC_ERRNOS:
+            return
+        raise
+
+    try:
+        os.fsync(directory_fd)
+    except OSError as exc:
+        if exc.errno not in _UNSUPPORTED_DIRECTORY_FSYNC_ERRNOS:
+            raise
+    finally:
+        os.close(directory_fd)
+
+
+_UNSUPPORTED_DIRECTORY_FSYNC_ERRNOS = {
+    errno.EINVAL,
+    getattr(errno, "ENOTSUP", errno.EINVAL),
+    getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+}

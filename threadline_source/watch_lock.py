@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import fcntl
+import errno
+import os
 from pathlib import Path
-from typing import IO
+from threading import Lock
+from typing import BinaryIO, ClassVar
 
 
 class WatcherAlreadyRunningError(RuntimeError):
@@ -14,35 +16,96 @@ class WatcherAlreadyRunningError(RuntimeError):
 class RepositoryWatcherLock:
     """Hold an advisory OS lock at ``.threadline/watcher.lock``."""
 
+    _held_paths: ClassVar[set[Path]] = set()
+    _held_paths_lock: ClassVar[Lock] = Lock()
+
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root.resolve()
         self.path = self.repo_root / ".threadline" / "watcher.lock"
-        self._file: IO[str] | None = None
+        self._file: BinaryIO | None = None
 
     def acquire(self) -> None:
         if self._file is not None:
             return
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = self.path.open("a+", encoding="utf-8")
+        lock_path = self.path.resolve()
+        with self._held_paths_lock:
+            if lock_path in self._held_paths:
+                raise WatcherAlreadyRunningError(
+                    f"Another Threadline Source watcher is already running for {self.repo_root}"
+                )
+            self._held_paths.add(lock_path)
+
+        lock_file = self.path.open("a+b")
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
+            self._ensure_lock_byte(lock_file)
+            self._lock_file(lock_file)
+        except OSError as exc:
             lock_file.close()
+            with self._held_paths_lock:
+                self._held_paths.discard(lock_path)
             raise WatcherAlreadyRunningError(
                 f"Another Threadline Source watcher is already running for {self.repo_root}"
             ) from exc
+        except Exception:
+            lock_file.close()
+            with self._held_paths_lock:
+                self._held_paths.discard(lock_path)
+            raise
 
         self._file = lock_file
 
     def release(self) -> None:
         if self._file is None:
             return
+        lock_path = self.path.resolve()
         try:
-            fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+            self._unlock_file(self._file)
         finally:
             self._file.close()
             self._file = None
+            with self._held_paths_lock:
+                self._held_paths.discard(lock_path)
+
+    @staticmethod
+    def _ensure_lock_byte(lock_file: BinaryIO) -> None:
+        lock_file.seek(0, os.SEEK_END)
+        if lock_file.tell() == 0:
+            lock_file.write(b"\0")
+            lock_file.flush()
+        lock_file.seek(0)
+
+    @staticmethod
+    def _lock_file(lock_file: BinaryIO) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+
+        import fcntl
+
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                raise
+            raise
+
+    @staticmethod
+    def _unlock_file(lock_file: BinaryIO) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+
+        import fcntl
+
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def __enter__(self) -> "RepositoryWatcherLock":
         self.acquire()

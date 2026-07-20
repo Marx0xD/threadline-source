@@ -7,6 +7,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+import threadline_source.client as source_client
 from tests.helpers import snapshot
 from threadline_source.client import (
     SourceUploadConflictError,
@@ -78,3 +79,7 @@ def test_http_conflict_is_surfaced_clearly():
 
     with pytest.raises(SourceUploadConflictError, match="conflicted"):
         asyncio.run(run_request())
+
+
+def test_misleading_single_snapshot_wrapper_is_removed():
+    assert not hasattr(source_client, "upload_source_snapshot")

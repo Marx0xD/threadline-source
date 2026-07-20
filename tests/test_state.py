@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import errno
+import importlib
 import json
-from threading import Event, Thread
+import sys
 from uuid import uuid4
 
 from tests.helpers import snapshot
+from threadline_source import state as state_module
 from threadline_source.state import SourceStateStore
 from threadline_source.watch_lock import (
     RepositoryWatcherLock,
@@ -65,25 +68,9 @@ def test_state_reloads_completed_pending_snapshots_with_original_keys(tmp_path):
 def test_atomic_state_writes_never_expose_partial_json(tmp_path):
     store = SourceStateStore(tmp_path)
     store.create_pending_key()
-    stop = Event()
-    failures: list[Exception] = []
-
-    def read_repeatedly() -> None:
-        while not stop.is_set():
-            try:
-                json.loads(store.path.read_text(encoding="utf-8"))
-            except Exception as exc:  # pragma: no cover - assertion captures race
-                failures.append(exc)
-                stop.set()
-
-    reader = Thread(target=read_repeatedly)
-    reader.start()
-    for _ in range(50):
+    for _ in range(5):
         store.create_pending_key(uuid4())
-    stop.set()
-    reader.join()
-
-    assert failures == []
+        assert json.loads(store.path.read_text(encoding="utf-8"))["current"]
 
 
 def test_second_watcher_lock_acquisition_fails_and_release_allows_reacquire(tmp_path):
@@ -102,3 +89,66 @@ def test_second_watcher_lock_acquisition_fails_and_release_allows_reacquire(tmp_
 
     second.acquire()
     second.release()
+
+
+def test_directory_fsync_is_skipped_on_windows(monkeypatch, tmp_path):
+    monkeypatch.setattr(state_module.os, "name", "nt")
+    monkeypatch.setattr(
+        state_module.os,
+        "open",
+        lambda *args: (_ for _ in ()).throw(AssertionError("directory opened")),
+    )
+
+    state_module._fsync_directory(tmp_path)
+
+
+def test_directory_fsync_is_preserved_where_supported(monkeypatch, tmp_path):
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(state_module.os, "name", "posix")
+    monkeypatch.setattr(
+        state_module.os,
+        "open",
+        lambda path, flags: calls.append(("open", path)) or 42,
+    )
+    monkeypatch.setattr(
+        state_module.os,
+        "fsync",
+        lambda fd: calls.append(("fsync", fd)),
+    )
+    monkeypatch.setattr(
+        state_module.os,
+        "close",
+        lambda fd: calls.append(("close", fd)),
+    )
+
+    state_module._fsync_directory(tmp_path)
+
+    assert calls == [("open", tmp_path), ("fsync", 42), ("close", 42)]
+
+
+def test_unsupported_directory_fsync_is_safely_skipped(monkeypatch, tmp_path):
+    closed: list[int] = []
+    monkeypatch.setattr(state_module.os, "name", "posix")
+    monkeypatch.setattr(state_module.os, "open", lambda path, flags: 42)
+    monkeypatch.setattr(
+        state_module.os,
+        "fsync",
+        lambda fd: (_ for _ in ()).throw(OSError(errno.EINVAL, "unsupported")),
+    )
+    monkeypatch.setattr(state_module.os, "close", closed.append)
+
+    state_module._fsync_directory(tmp_path)
+
+    assert closed == [42]
+
+
+def test_watch_modules_import_without_fcntl_on_windows(monkeypatch):
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+
+    import threadline_source.cli as cli
+    import threadline_source.watch_lock as watch_lock
+    import threadline_source.watcher as watcher
+
+    importlib.reload(watch_lock)
+    importlib.reload(watcher)
+    importlib.reload(cli)

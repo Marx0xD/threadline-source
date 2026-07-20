@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-
 import httpx
 
 
@@ -93,16 +92,3 @@ async def upload_source_snapshots(
 
     except httpx.HTTPError as exc:
         raise SourceUploadError(f"Source snapshot batch upload failed: {exc}") from exc
-
-
-async def upload_source_snapshot(
-    backend_url: str,
-    project_key: str,
-    snapshot: dict[str, Any],
-) -> dict[str, Any]:
-    """Backward-compatible single-item wrapper around the batch endpoint."""
-    return await upload_source_snapshots(
-        backend_url=backend_url,
-        ingestion_key=project_key,
-        snapshots=[snapshot],
-    )

@@ -66,24 +66,8 @@ def recover_watcher_state(
     snapshot_builder: SnapshotBuilder = build_current_snapshot,
 ) -> None:
     """Recover interrupted work and detect changes missed while stopped."""
-    current = state_store.current()
-    if current is None:
-        key = state_store.create_pending_key()
-        coordinator.rebuild_pending_key(key)
-        return
-
-    if current.status == "pending":
-        if not state_store.has_completed_payload(current.source_version_key):
-            coordinator.rebuild_pending_key(str(current.source_version_key))
-        return
-
-    snapshot = snapshot_builder(repo_root)
-    if snapshot["snapshot_hash"] == current.snapshot_hash:
-        return
-
-    key = state_store.create_pending_key()
-    queued = state_store.attach_completed_snapshot(key, snapshot)
-    on_snapshot_ready(queued)
+    del repo_root, state_store, on_snapshot_ready, snapshot_builder
+    coordinator.recover_current_state()
 
 
 def watch_project(
@@ -117,32 +101,33 @@ def watch_project(
             snapshot_builder=build_current_snapshot,
             on_snapshot_ready=uploader.trigger,
             quiet_period=quiet_period,
+            build_retry_delay=upload_retry_delay,
+            on_error=error_handler,
         )
         observer = Observer()
+        observer_scheduled = False
         observer_started = False
         stop_event = Event()
 
         try:
-            recover_watcher_state(
-                repo_root=root,
-                state_store=state_store,
-                coordinator=coordinator,
-                on_snapshot_ready=uploader.trigger,
-            )
-            uploader.start()
+            coordinator.prepare_recovery()
             observer.schedule(
                 SourceChangeHandler(coordinator),
                 path=str(root),
                 recursive=True,
             )
+            observer_scheduled = True
             observer.start()
             observer_started = True
+            coordinator.start_recovery()
+            uploader.start()
             stop_event.wait()
         except KeyboardInterrupt:
             pass
         finally:
-            if observer_started:
+            if observer_scheduled:
                 observer.stop()
+            if observer_started or observer.is_alive():
                 observer.join()
             coordinator.close()
             uploader.stop()
