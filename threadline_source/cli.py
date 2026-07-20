@@ -3,6 +3,7 @@ from pathlib import Path
 
 import typer
 
+from threadline_source.config import get_config
 from threadline_source.filters import filter_relevant_source_files
 from threadline_source.git_state import (
     GitCommandError,
@@ -15,11 +16,24 @@ from threadline_source.git_state import (
 from threadline_source.indexer import index_project
 from threadline_source.parser import parse_python_file
 from threadline_source.watcher import watch_project
+from threadline_source.watch_lock import WatcherAlreadyRunningError
+
 
 app = typer.Typer(
     name="threadline-source",
     help="Git-backed source watcher and indexer for Threadline.",
 )
+
+
+def source_snapshot_endpoint(backend_url: str) -> str:
+    base = backend_url.rstrip("/")
+    if base.endswith("/source-intelligence/snapshots"):
+        return base
+    if base.endswith("/api"):
+        base = f"{base}/v1"
+    elif not base.endswith("/api/v1"):
+        base = f"{base}/api/v1"
+    return f"{base}/source-intelligence/snapshots"
 
 
 @app.command()
@@ -114,19 +128,26 @@ def watch(
     typer.echo(f"Repo root: {repo_root}")
     typer.echo("Watching for source file changes...")
     typer.echo("Press Ctrl+C to stop.")
-    typer.echo(f"project_key:{project_key}")
 
-    def on_snapshot(snapshot: dict) -> None:
-        typer.echo(json.dumps(snapshot, indent=4))
-        typer.echo("")
-        typer.echo("Source snapshot rebuilt.")
-        typer.echo(f"Snapshot hash: {snapshot['snapshot_hash']}")
-        typer.echo(f"Files indexed: {len(snapshot['files'])}")
+    config = get_config()
+    snapshot_endpoint = source_snapshot_endpoint(config.backend_url)
 
-    watch_project(
-        repo_root=repo_root,
-        on_snapshot=on_snapshot,
-    )
+    try:
+        watch_project(
+            repo_root=repo_root,
+            ingestion_key=project_key,
+            backend_url=snapshot_endpoint,
+            quiet_period=config.watch_quiet_period_seconds,
+            max_upload_batch_size=config.max_upload_batch_size,
+            upload_retry_delay=config.upload_retry_seconds,
+            on_error=lambda error: typer.echo(
+                f"Snapshot upload failed: {error}",
+                err=True,
+            ),
+        )
+    except WatcherAlreadyRunningError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
 
 
 @app.command()
