@@ -176,6 +176,8 @@ class WatchBatchCoordinator:
     def _start_ready_build_locked(self) -> None:
         if self._closed or self._building or self._retry_timer is not None:
             return
+        if self._recovery is not None:
+            return
         if self._ready_queue:
             batch = self._ready_queue.popleft()
         elif self._pending is not None and self._pending.ready:

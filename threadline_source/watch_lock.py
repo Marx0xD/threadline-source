@@ -13,6 +13,10 @@ class WatcherAlreadyRunningError(RuntimeError):
     """Raised when another watcher already owns the repository lock."""
 
 
+class _LockContentionError(RuntimeError):
+    """Internal signal raised only by an operating-system lock operation."""
+
+
 class RepositoryWatcherLock:
     """Hold an advisory OS lock at ``.threadline/watcher.lock``."""
 
@@ -37,19 +41,23 @@ class RepositoryWatcherLock:
                 )
             self._held_paths.add(lock_path)
 
-        lock_file = self.path.open("a+b")
+        lock_file: BinaryIO | None = None
         try:
+            lock_file = self.path.open("a+b")
             self._ensure_lock_byte(lock_file)
-            self._lock_file(lock_file)
-        except OSError as exc:
-            lock_file.close()
-            with self._held_paths_lock:
-                self._held_paths.discard(lock_path)
-            raise WatcherAlreadyRunningError(
-                f"Another Threadline Source watcher is already running for {self.repo_root}"
-            ) from exc
-        except Exception:
-            lock_file.close()
+            try:
+                self._lock_file(lock_file)
+            except _LockContentionError as exc:
+                raise WatcherAlreadyRunningError(
+                    "Another Threadline Source watcher is already running "
+                    f"for {self.repo_root}"
+                ) from exc
+        except BaseException:
+            if lock_file is not None:
+                try:
+                    lock_file.close()
+                except OSError:
+                    pass
             with self._held_paths_lock:
                 self._held_paths.discard(lock_path)
             raise
@@ -82,7 +90,12 @@ class RepositoryWatcherLock:
             import msvcrt
 
             lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if RepositoryWatcherLock._is_lock_contention_error(exc):
+                    raise _LockContentionError from exc
+                raise
             return
 
         import fcntl
@@ -90,9 +103,20 @@ class RepositoryWatcherLock:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            if exc.errno in {errno.EACCES, errno.EAGAIN}:
-                raise
+            if RepositoryWatcherLock._is_lock_contention_error(exc):
+                raise _LockContentionError from exc
             raise
+
+    @staticmethod
+    def _is_lock_contention_error(error: OSError) -> bool:
+        if os.name == "nt":
+            return error.errno in {
+                errno.EACCES,
+                errno.EAGAIN,
+                getattr(errno, "EDEADLK", errno.EACCES),
+            } or getattr(error, "winerror", None) in {32, 33, 36}
+
+        return error.errno in {errno.EACCES, errno.EAGAIN}
 
     @staticmethod
     def _unlock_file(lock_file: BinaryIO) -> None:

@@ -18,3 +18,4 @@ tests/fixtures/
 .env
 .env.*
 !.env.example
+*.diff

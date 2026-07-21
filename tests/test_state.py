@@ -4,10 +4,18 @@ import errno
 import importlib
 import json
 import sys
+from io import BytesIO
+from pathlib import Path
+from threading import Event, Thread
+from types import SimpleNamespace
 from uuid import uuid4
+
+import pytest
 
 from tests.helpers import snapshot
 from threadline_source import state as state_module
+from threadline_source import watch_lock as watch_lock_module
+from threadline_source.schemas import SourceState
 from threadline_source.state import SourceStateStore
 from threadline_source.watch_lock import (
     RepositoryWatcherLock,
@@ -68,9 +76,43 @@ def test_state_reloads_completed_pending_snapshots_with_original_keys(tmp_path):
 def test_atomic_state_writes_never_expose_partial_json(tmp_path):
     store = SourceStateStore(tmp_path)
     store.create_pending_key()
-    for _ in range(5):
-        store.create_pending_key(uuid4())
-        assert json.loads(store.path.read_text(encoding="utf-8"))["current"]
+    reader_active = Event()
+    stop_reader = Event()
+    failures: list[Exception] = []
+    valid_read_count = 0
+
+    def read_repeatedly() -> None:
+        nonlocal valid_read_count
+        while not stop_reader.is_set():
+            try:
+                raw_state = store.path.read_text(encoding="utf-8")
+                if not raw_state:
+                    raise AssertionError("state file was empty")
+                parsed_state = json.loads(raw_state)
+                validated_state = SourceState.model_validate(parsed_state)
+                if validated_state.current is None:
+                    raise AssertionError("state file had no current source version")
+                if parsed_state.get("schema_version") != 1:
+                    raise AssertionError("state file was partial")
+                valid_read_count += 1
+                reader_active.set()
+            except Exception as exc:  # pragma: no cover - assertion captures race
+                failures.append(exc)
+                stop_reader.set()
+
+    reader = Thread(target=read_repeatedly)
+    reader.start()
+    try:
+        assert reader_active.wait(2), "reader did not observe the initial state"
+        for _ in range(100):
+            store.create_pending_key(uuid4())
+    finally:
+        stop_reader.set()
+        reader.join(timeout=5)
+
+    assert not reader.is_alive()
+    assert valid_read_count > 0
+    assert failures == []
 
 
 def test_second_watcher_lock_acquisition_fails_and_release_allows_reacquire(tmp_path):
@@ -89,6 +131,183 @@ def test_second_watcher_lock_acquisition_fails_and_release_allows_reacquire(tmp_
 
     second.acquire()
     second.release()
+
+
+
+
+def test_os_lock_contention_is_reported_as_watcher_contention(
+    monkeypatch,
+    tmp_path,
+):
+    lock = RepositoryWatcherLock(tmp_path)
+    if watch_lock_module.os.name == "nt":
+        import msvcrt
+
+        monkeypatch.setattr(
+            msvcrt,
+            "locking",
+            lambda *args: (_ for _ in ()).throw(OSError(errno.EACCES, "lock is held")),
+        )
+    else:
+        import fcntl
+
+        monkeypatch.setattr(
+            fcntl,
+            "flock",
+            lambda *args: (_ for _ in ()).throw(OSError(errno.EAGAIN, "lock is held")),
+        )
+
+    with pytest.raises(WatcherAlreadyRunningError):
+        lock.acquire()
+
+
+def test_mocked_windows_locking_contention_is_reported_as_watcher_contention(
+    monkeypatch,
+    tmp_path,
+):
+    lock = RepositoryWatcherLock(tmp_path)
+    lock_file = BytesIO()
+    lock_file.fileno = lambda: 42
+    fake_msvcrt = SimpleNamespace(
+        LK_NBLCK=1,
+        LK_UNLCK=2,
+        locking=lambda *args: (_ for _ in ()).throw(
+            OSError(errno.EACCES, "lock is held")
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: lock_file)
+    monkeypatch.setattr(watch_lock_module.os, "name", "nt")
+
+    with pytest.raises(WatcherAlreadyRunningError):
+        lock.acquire()
+
+    assert lock_file.closed
+
+
+def test_mocked_windows_unexpected_lock_error_is_preserved(monkeypatch, tmp_path):
+    lock = RepositoryWatcherLock(tmp_path)
+    lock_file = BytesIO()
+    lock_file.fileno = lambda: 42
+    fake_msvcrt = SimpleNamespace(
+        LK_NBLCK=1,
+        LK_UNLCK=2,
+        locking=lambda *args: (_ for _ in ()).throw(
+            OSError(errno.EIO, "lock operation failed")
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: lock_file)
+    monkeypatch.setattr(watch_lock_module.os, "name", "nt")
+
+    with pytest.raises(OSError, match="lock operation failed") as raised:
+        lock.acquire()
+
+    assert raised.value.errno == errno.EIO
+    assert not isinstance(raised.value, WatcherAlreadyRunningError)
+    assert lock_file.closed
+
+
+def test_permission_failure_opening_lock_file_is_not_contention(
+    monkeypatch,
+    tmp_path,
+):
+    lock = RepositoryWatcherLock(tmp_path)
+
+    def fail_open(path, *args, **kwargs):
+        raise PermissionError(errno.EACCES, "permission denied", str(path))
+
+    monkeypatch.setattr(Path, "open", fail_open)
+
+    with pytest.raises(PermissionError) as raised:
+        lock.acquire()
+
+    assert not isinstance(raised.value, WatcherAlreadyRunningError)
+    assert lock.path.resolve() not in RepositoryWatcherLock._held_paths
+
+
+def test_failure_writing_lock_byte_is_not_contention(monkeypatch, tmp_path):
+    lock = RepositoryWatcherLock(tmp_path)
+
+    class WriteFailingFile(BytesIO):
+        def write(self, data):
+            raise OSError(errno.EIO, "write failed")
+
+    lock_file = WriteFailingFile()
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: lock_file)
+
+    with pytest.raises(OSError, match="write failed") as raised:
+        lock.acquire()
+
+    assert not isinstance(raised.value, WatcherAlreadyRunningError)
+    assert lock_file.closed
+
+
+def test_unexpected_lock_operation_oserror_is_preserved(monkeypatch, tmp_path):
+    lock = RepositoryWatcherLock(tmp_path)
+    if watch_lock_module.os.name == "nt":
+        import msvcrt
+
+        monkeypatch.setattr(
+            msvcrt,
+            "locking",
+            lambda *args: (_ for _ in ()).throw(
+                OSError(errno.EIO, "lock operation failed")
+            ),
+        )
+    else:
+        import fcntl
+
+        monkeypatch.setattr(
+            fcntl,
+            "flock",
+            lambda *args: (_ for _ in ()).throw(
+                OSError(errno.EIO, "lock operation failed")
+            ),
+        )
+
+    with pytest.raises(OSError, match="lock operation failed") as raised:
+        lock.acquire()
+
+    assert raised.value.errno == errno.EIO
+    assert not isinstance(raised.value, WatcherAlreadyRunningError)
+
+
+def test_failed_lock_acquisition_removes_held_path(monkeypatch, tmp_path):
+    lock = RepositoryWatcherLock(tmp_path)
+
+    monkeypatch.setattr(
+        RepositoryWatcherLock,
+        "_ensure_lock_byte",
+        staticmethod(
+            lambda lock_file: (_ for _ in ()).throw(
+                RuntimeError("initialization failed")
+            )
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="initialization failed"):
+        lock.acquire()
+
+    assert lock.path.resolve() not in RepositoryWatcherLock._held_paths
+
+
+def test_failed_lock_acquisition_closes_open_file(monkeypatch, tmp_path):
+    lock = RepositoryWatcherLock(tmp_path)
+    lock_file = BytesIO()
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: lock_file)
+    monkeypatch.setattr(
+        RepositoryWatcherLock,
+        "_lock_file",
+        staticmethod(
+            lambda opened_file: (_ for _ in ()).throw(OSError(errno.EIO, "failed"))
+        ),
+    )
+
+    with pytest.raises(OSError, match="failed"):
+        lock.acquire()
+
+    assert lock_file.closed
 
 
 def test_directory_fsync_is_skipped_on_windows(monkeypatch, tmp_path):

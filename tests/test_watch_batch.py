@@ -51,6 +51,20 @@ def success_response(items: list[dict]) -> dict:
     }
 
 
+def wait_for_pending_batch_to_be_ready(
+    batches: WatchBatchCoordinator,
+    timeout: float = 1.0,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    with batches._condition:
+        while batches._pending is None or not batches._pending.ready:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            batches._condition.wait(remaining)
+        return True
+
+
 def test_200_watchdog_events_in_one_debounce_create_one_key_build_and_snapshot(
     tmp_path,
 ):
@@ -369,10 +383,17 @@ def test_restart_rebuilds_pending_key_without_completed_payload(tmp_path):
     original_key = first_store.create_pending_key()
     reloaded_store = SourceStateStore(tmp_path)
     ready: list[dict] = []
+    keys_observed_during_build: list[str] = []
+
+    def build(root):
+        persisted = SourceStateStore(root).current()
+        keys_observed_during_build.append(str(persisted.source_version_key))
+        return snapshot(1)
+
     batches = WatchBatchCoordinator(
         tmp_path,
         reloaded_store,
-        lambda root: snapshot(1),
+        build,
         ready.append,
         quiet_period=0,
     )
@@ -386,6 +407,9 @@ def test_restart_rebuilds_pending_key_without_completed_payload(tmp_path):
         )
         assert batches.wait_for_idle()
         assert ready[0]["source_version_key"] == original_key
+        assert keys_observed_during_build == [original_key]
+        assert str(reloaded_store.current().source_version_key) == original_key
+        assert reloaded_store.pending_uploads() == ready
     finally:
         batches.close()
 
@@ -438,6 +462,99 @@ def test_confirmed_unchanged_restart_queues_new_key_before_build(tmp_path):
         batches.close()
 
 
+def test_ready_event_waits_for_reserved_recovery_and_builds_second(tmp_path):
+    store = SourceStateStore(tmp_path)
+    builds = 0
+    active = 0
+    max_active = 0
+    lock = Lock()
+    ready: list[dict] = []
+
+    def build(root):
+        nonlocal builds, active, max_active
+        with lock:
+            builds += 1
+            active += 1
+            max_active = max(max_active, active)
+            index = builds
+        try:
+            return snapshot(index)
+        finally:
+            with lock:
+                active -= 1
+
+    batches = WatchBatchCoordinator(
+        tmp_path,
+        store,
+        build,
+        ready.append,
+        quiet_period=0.01,
+    )
+    handler = SourceChangeHandler(batches)
+    try:
+        recovery_key = batches.prepare_recovery()
+        assert str(store.current().source_version_key) == recovery_key
+
+        handler.on_modified(FileModifiedEvent(str(tmp_path / "changed.py")))
+        event_key = str(store.current().source_version_key)
+        assert event_key != recovery_key
+        assert wait_for_pending_batch_to_be_ready(batches)
+        assert builds == 0
+        assert ready == []
+
+        batches.start_recovery()
+        assert batches.wait_for_idle()
+
+        assert max_active == 1
+        assert [item["source_version_key"] for item in ready] == [
+            recovery_key,
+            event_key,
+        ]
+    finally:
+        batches.close()
+
+
+def test_several_events_before_recovery_share_one_later_debounced_batch(tmp_path):
+    store = SourceStateStore(tmp_path)
+    builds = 0
+    ready: list[dict] = []
+
+    def build(root):
+        nonlocal builds
+        builds += 1
+        return snapshot(builds)
+
+    batches = WatchBatchCoordinator(
+        tmp_path,
+        store,
+        build,
+        ready.append,
+        quiet_period=0.01,
+    )
+    handler = SourceChangeHandler(batches)
+    try:
+        recovery_key = batches.prepare_recovery()
+        handler.on_modified(FileModifiedEvent(str(tmp_path / "first.py")))
+        event_key = str(store.current().source_version_key)
+        handler.on_modified(FileModifiedEvent(str(tmp_path / "second.py")))
+
+        assert str(store.current().source_version_key) == event_key
+        assert event_key != recovery_key
+        assert wait_for_pending_batch_to_be_ready(batches)
+        assert builds == 0
+
+        batches.start_recovery()
+        assert batches.wait_for_idle()
+
+        assert builds == 2
+        assert [item["source_version_key"] for item in ready] == [
+            recovery_key,
+            event_key,
+        ]
+    finally:
+        batches.close()
+
+
 def test_event_during_recovery_gets_later_key_and_serialized_build(tmp_path):
     store = SourceStateStore(tmp_path)
     recovery_started = Event()
@@ -478,6 +595,9 @@ def test_event_during_recovery_gets_later_key_and_serialized_build(tmp_path):
         handler.on_modified(FileModifiedEvent(str(tmp_path / "changed.py")))
         event_key = str(store.current().source_version_key)
         assert event_key != recovery_key
+        assert wait_for_pending_batch_to_be_ready(batches)
+        assert build_count == 1
+        assert max_active == 1
 
         release_recovery.set()
         assert batches.wait_for_idle()
@@ -559,6 +679,91 @@ def test_build_failure_reports_and_retries_same_key_before_later_event(tmp_path)
             original_key,
             later_key,
         ]
+    finally:
+        batches.close()
+
+
+def test_recovery_retry_keeps_same_key_and_stays_ahead_of_ready_event(tmp_path):
+    store = SourceStateStore(tmp_path)
+    attempts: list[float] = []
+    active = 0
+    max_active = 0
+    lock = Lock()
+    failed = Event()
+    errors: list[Exception] = []
+    ready: list[dict] = []
+
+    def build(root):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            attempts.append(time.monotonic())
+            attempt = len(attempts)
+        try:
+            if attempt == 1:
+                raise RuntimeError("recovery failed")
+            return snapshot(attempt)
+        finally:
+            with lock:
+                active -= 1
+
+    def report_error(error):
+        errors.append(error)
+        failed.set()
+
+    batches = WatchBatchCoordinator(
+        tmp_path,
+        store,
+        build,
+        ready.append,
+        quiet_period=0.01,
+        build_retry_delay=0.05,
+        on_error=report_error,
+    )
+    handler = SourceChangeHandler(batches)
+    try:
+        recovery_key = batches.prepare_recovery()
+        handler.on_modified(FileModifiedEvent(str(tmp_path / "changed.py")))
+        event_key = str(store.current().source_version_key)
+        assert wait_for_pending_batch_to_be_ready(batches)
+
+        batches.start_recovery()
+        assert failed.wait(1)
+        assert len(attempts) == 1
+        assert ready == []
+        assert str(store.current().source_version_key) == event_key
+
+        assert batches.wait_for_idle()
+
+        assert str(errors[0]) == "recovery failed"
+        assert len(attempts) == 3
+        assert attempts[1] - attempts[0] >= 0.04
+        assert max_active == 1
+        assert [item["source_version_key"] for item in ready] == [
+            recovery_key,
+            event_key,
+        ]
+    finally:
+        batches.close()
+
+
+def test_ready_event_builds_normally_without_reserved_recovery(tmp_path):
+    started = Event()
+    ready: list[dict] = []
+
+    def build(root):
+        started.set()
+        return snapshot(1)
+
+    store, batches, handler = coordinator(tmp_path, build, ready)
+    try:
+        handler.on_modified(FileModifiedEvent(str(tmp_path / "changed.py")))
+        event_key = str(store.current().source_version_key)
+
+        assert started.wait(1)
+        assert batches.wait_for_idle()
+        assert [item["source_version_key"] for item in ready] == [event_key]
     finally:
         batches.close()
 
