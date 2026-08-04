@@ -1,4 +1,5 @@
 import ast
+from collections.abc import Mapping
 from pathlib import Path
 
 from threadline_source.schemas import (
@@ -51,6 +52,7 @@ def extract_top_level_symbols_and_routes(
 ) -> tuple[list[SourceSymbolPayload], list[SourceRoutePayload]]:
     symbols: list[SourceSymbolPayload] = []
     routes: list[SourceRoutePayload] = []
+    router_prefixes = get_apirouter_prefixes(tree)
 
     for node in tree.body:
         if isinstance(node, ast.AsyncFunctionDef):
@@ -61,7 +63,7 @@ def extract_top_level_symbols_and_routes(
                     qualified_name=node.name,
                 )
             )
-            routes.extend(extract_routes_from_function(node))
+            routes.extend(extract_routes_from_function(node, router_prefixes))
 
         elif isinstance(node, ast.FunctionDef):
             symbols.append(
@@ -71,7 +73,7 @@ def extract_top_level_symbols_and_routes(
                     qualified_name=node.name,
                 )
             )
-            routes.extend(extract_routes_from_function(node))
+            routes.extend(extract_routes_from_function(node, router_prefixes))
 
         elif isinstance(node, ast.ClassDef):
             symbols.append(build_class_symbol(node))
@@ -153,6 +155,7 @@ def build_function_symbol(
 
 def extract_routes_from_function(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
+    router_prefixes: Mapping[str, str] | None = None,
 ) -> list[SourceRoutePayload]:
     """
     Look at a function's decorators and extract FastAPI routes.
@@ -174,6 +177,7 @@ def extract_routes_from_function(
             handler_name=node.name,
             start_line=get_node_start_line(node),
             end_line=get_node_end_line(node),
+            router_prefixes=router_prefixes,
         )
 
         if route is not None:
@@ -187,6 +191,7 @@ def extract_fastapi_route_from_decorator(
     handler_name: str,
     start_line: int | None,
     end_line: int | None,
+    router_prefixes: Mapping[str, str] | None = None,
 ) -> SourceRoutePayload | None:
     if not isinstance(decorator, ast.Call):
         return None
@@ -197,6 +202,12 @@ def extract_fastapi_route_from_decorator(
     if http_method is None or route_path is None:
         return None
 
+    router_name = get_router_name_from_decorator_call(decorator)
+    if router_name is not None and router_prefixes is not None:
+        prefix = router_prefixes.get(router_name)
+        if prefix is not None:
+            route_path = join_route_prefix(prefix, route_path)
+
     return SourceRoutePayload(
         end_line=end_line,
         start_line=start_line,
@@ -204,6 +215,83 @@ def extract_fastapi_route_from_decorator(
         route_path=route_path,
         http_method=http_method,
     )
+
+
+def get_apirouter_prefixes(tree: ast.Module) -> dict[str, str]:
+    """Return statically known prefixes for module-level APIRouter instances."""
+    router_prefixes: dict[str, str] = {}
+
+    for node in tree.body:
+        targets: list[ast.expr]
+        value: ast.expr | None
+
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+            value = node.value
+        else:
+            continue
+
+        prefix = get_static_apirouter_prefix(value)
+        if prefix is None:
+            continue
+
+        for target in targets:
+            if isinstance(target, ast.Name):
+                router_prefixes[target.id] = prefix
+
+    return router_prefixes
+
+
+def get_static_apirouter_prefix(value: ast.expr | None) -> str | None:
+    if not isinstance(value, ast.Call) or not is_apirouter_constructor(value.func):
+        return None
+
+    for keyword in value.keywords:
+        if keyword.arg != "prefix":
+            continue
+
+        if isinstance(keyword.value, ast.Constant) and isinstance(
+            keyword.value.value, str
+        ):
+            return keyword.value.value
+
+        return None
+
+    return ""
+
+
+def is_apirouter_constructor(function: ast.expr) -> bool:
+    if isinstance(function, ast.Name):
+        return function.id == "APIRouter"
+
+    return (
+        isinstance(function, ast.Attribute)
+        and function.attr == "APIRouter"
+        and isinstance(function.value, ast.Name)
+        and function.value.id == "fastapi"
+    )
+
+
+def get_router_name_from_decorator_call(decorator: ast.Call) -> str | None:
+    if not isinstance(decorator.func, ast.Attribute):
+        return None
+
+    router = decorator.func.value
+    if isinstance(router, ast.Name):
+        return router.id
+
+    return None
+
+
+def join_route_prefix(prefix: str, route_path: str) -> str:
+    """Join an APIRouter prefix and decorator-local path at one slash boundary."""
+    if not prefix:
+        return route_path
+
+    return f"{prefix.rstrip('/')}/{route_path.lstrip('/')}"
 
 
 def get_http_method_from_decorator_call(

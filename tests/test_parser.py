@@ -6,8 +6,10 @@ import pytest
 from threadline_source.parser import (
     extract_fastapi_route_from_decorator,
     extract_routes_from_function,
+    get_apirouter_prefixes,
     get_http_method_from_decorator_call,
     get_route_path_from_decorator_call,
+    join_route_prefix,
     parse_python_file,
     parse_source_file,
 )
@@ -321,6 +323,118 @@ def test_parse_python_file_ignores_non_function_top_level_nodes(tmp_path):
             "end_line": 7,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("router_assignment", "decorator", "expected_path"),
+    [
+        ('router = APIRouter(prefix="/internal")', '@router.get("/shipments")', "/internal/shipments"),
+        ("router = APIRouter()", '@router.get("/shipments")', "/shipments"),
+        ('router = APIRouter(prefix="/internal/")', '@router.get("/shipments")', "/internal/shipments"),
+        ('router = APIRouter(prefix="/internal")', '@router.get("shipments")', "/internal/shipments"),
+        ('router = fastapi.APIRouter(prefix="/internal")', '@router.get("/shipments")', "/internal/shipments"),
+        ('router = APIRouter(prefix="/internal")', '@router.get("/")', "/internal/"),
+    ],
+)
+def test_parse_python_file_applies_static_apirouter_prefix(
+    tmp_path, router_assignment, decorator, expected_path
+):
+    path = tmp_path / "routes.py"
+    path.write_text(
+        f"{router_assignment}\n\n{decorator}\ndef handler():\n    pass\n",
+        encoding="utf-8",
+    )
+
+    parsed = parse_python_file(path)
+
+    assert [route.route_path for route in parsed.routes] == [expected_path]
+
+
+def test_parse_python_file_supports_multiple_router_prefixes(tmp_path):
+    path = tmp_path / "routes.py"
+    path.write_text(
+        'public_router = APIRouter(prefix="/public")\n'
+        'admin_router = APIRouter(prefix="/admin")\n'
+        "\n"
+        '@public_router.get("/status")\n'
+        "def public_status():\n"
+        "    pass\n"
+        "\n"
+        '@admin_router.post("users")\n'
+        "def create_admin_user():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    parsed = parse_python_file(path)
+
+    assert {
+        route.handler_name: route.route_path for route in parsed.routes
+    } == {
+        "public_status": "/public/status",
+        "create_admin_user": "/admin/users",
+    }
+
+
+def test_unrelated_decorator_object_does_not_receive_router_prefix(tmp_path):
+    path = tmp_path / "routes.py"
+    path.write_text(
+        'router = APIRouter(prefix="/internal")\n'
+        "\n"
+        '@unrelated.get("/status")\n'
+        "def status():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    parsed = parse_python_file(path)
+
+    assert [route.route_path for route in parsed.routes] == ["/status"]
+
+
+def test_dynamic_apirouter_prefix_preserves_decorator_local_path(tmp_path):
+    path = tmp_path / "routes.py"
+    path.write_text(
+        "router = APIRouter(prefix=API_PREFIX)\n"
+        "\n"
+        '@router.get("/status")\n'
+        "def status():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    parsed = parse_python_file(path)
+
+    assert [route.route_path for route in parsed.routes] == ["/status"]
+
+
+def test_get_apirouter_prefixes_only_returns_supported_static_assignments():
+    tree = ast.parse(
+        'router = APIRouter(prefix="/internal")\n'
+        'api_router: APIRouter = fastapi.APIRouter(prefix="/api")\n'
+        'dynamic_router = APIRouter(prefix=PREFIX)\n'
+        'not_a_router = SomethingElse(prefix="/other")\n'
+    )
+
+    assert get_apirouter_prefixes(tree) == {
+        "router": "/internal",
+        "api_router": "/api",
+    }
+
+
+@pytest.mark.parametrize(
+    ("prefix", "route_path", "expected"),
+    [
+        ("/internal", "/shipments", "/internal/shipments"),
+        ("/internal/", "/shipments", "/internal/shipments"),
+        ("/internal", "shipments", "/internal/shipments"),
+        ("", "/shipments", "/shipments"),
+        ("", "/", "/"),
+        ("/internal", "/", "/internal/"),
+    ],
+)
+def test_join_route_prefix(prefix, route_path, expected):
+    assert join_route_prefix(prefix, route_path) == expected
 
 
 def test_parse_python_file_with_invalid_syntax_raises_syntax_error(tmp_path):
