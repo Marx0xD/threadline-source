@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-
 import httpx
 
 
@@ -19,6 +18,12 @@ class SourceUploadError(SourceClientError):
     """
     Raised when source snapshot upload fails.
     """
+
+    pass
+
+
+class SourceUploadConflictError(SourceUploadError):
+    """Raised when a source-version key conflicts with a stored snapshot."""
 
     pass
 
@@ -43,27 +48,47 @@ def prepare_snapshot_for_upload(
     return upload_snapshot
 
 
-async def upload_source_snapshot(
+async def upload_source_snapshots(
     backend_url: str,
-    project_key: str,
-    snapshot: dict[str, Any],
+    ingestion_key: str,
+    snapshots: list[dict[str, Any]],
+    *,
+    client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """
-    Upload a source snapshot to the Threadline backend using httpx.
+    Upload several complete snapshots in one HTTP request.
     """
+    if not snapshots:
+        raise ValueError("At least one source snapshot is required")
+
+    data = {
+        "snapshots": [
+            prepare_snapshot_for_upload(snapshot=snapshot) for snapshot in snapshots
+        ]
+    }
+    headers = {"X-Threadline-Ingestion-Key": ingestion_key}
+
     try:
-        async with httpx.AsyncClient() as client:
-            data = prepare_snapshot_for_upload(snapshot=snapshot)
-            headers = {"x-project-key": project_key}
+        if client is not None:
             response = await client.post(backend_url, headers=headers, json=data)
+        else:
+            async with httpx.AsyncClient() as request_client:
+                response = await request_client.post(
+                    backend_url,
+                    headers=headers,
+                    json=data,
+                )
 
-            response.raise_for_status()
-
-            return response.json()
+        response.raise_for_status()
+        return response.json()
     except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 409:
+            raise SourceUploadConflictError(
+                "Source snapshot upload conflicted with an existing source-version key"
+            ) from exc
         raise SourceUploadError(
-            f"Source snapshot upload failed with status {exc.response.status_code}"
+            f"Source snapshot batch upload failed with status {exc.response.status_code}"
         ) from exc
 
     except httpx.HTTPError as exc:
-        raise SourceUploadError(f"Source snapshot upload failed: {exc}") from exc
+        raise SourceUploadError(f"Source snapshot batch upload failed: {exc}") from exc

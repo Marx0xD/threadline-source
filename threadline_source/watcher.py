@@ -1,5 +1,3 @@
-# threadline_source/watcher.py
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,122 +10,124 @@ from watchdog.observers import Observer
 from threadline_source.filters import is_relevant_source_file
 from threadline_source.indexer import index_project
 from threadline_source.snapshot import build_source_snapshot
+from threadline_source.state import SourceStateStore
+from threadline_source.watch_batch import SnapshotBatchUploader, WatchBatchCoordinator
+from threadline_source.watch_lock import RepositoryWatcherLock
 
-SnapshotHandler = Callable[[dict[str, Any]], None]
+SnapshotBuilder = Callable[[Path], dict[str, Any]]
+ErrorHandler = Callable[[Exception], None]
 
 
-def build_current_snapshot(
-    repo_root: Path,
-) -> dict[str, Any]:
-    """
-    Build the latest full source snapshot for the repo.
-    """
-
+def build_current_snapshot(repo_root: Path) -> dict[str, Any]:
+    """Build the latest complete source snapshot for the repository."""
     indexed_files = index_project(repo_root=repo_root)
-    current_snapshot = build_source_snapshot(
-        repo_root=repo_root, indexed_files=indexed_files
-    )
-
-    return current_snapshot
+    return build_source_snapshot(repo_root=repo_root, indexed_files=indexed_files)
 
 
 class SourceChangeHandler(FileSystemEventHandler):
-    """
-    Watchdog handler for source file changes.
-    """
+    """Filter watchdog events and notify the change-batch coordinator."""
 
-    def __init__(
-        self,
-        repo_root: Path,
-        on_snapshot: SnapshotHandler,
-    ) -> None:
-        self.repo_root = repo_root.resolve()
-        self.on_snapshot = on_snapshot
+    def __init__(self, coordinator: WatchBatchCoordinator) -> None:
+        self.coordinator = coordinator
 
-    def on_created(
-        self,
-        event: FileSystemEvent,
-    ) -> None:
-        self._handle_event(event=event)
+    def on_created(self, event: FileSystemEvent) -> None:
+        self._handle_event(event)
 
-    def on_modified(
-        self,
-        event: FileSystemEvent,
-    ) -> None:
-        self._handle_event(event=event)
+    def on_modified(self, event: FileSystemEvent) -> None:
+        self._handle_event(event)
 
-    def on_deleted(
-        self,
-        event: FileSystemEvent,
-    ) -> None:
-        self._handle_event(event=event)
+    def on_deleted(self, event: FileSystemEvent) -> None:
+        self._handle_event(event)
 
-    def on_moved(
-        self,
-        event: FileSystemEvent,
-    ) -> None:
+    def on_moved(self, event: FileSystemEvent) -> None:
         if event.is_directory:
             return
 
         src_path = Path(str(event.src_path))
-
         dest_path_raw = getattr(event, "dest_path", None)
         dest_path = Path(str(dest_path_raw)) if dest_path_raw else None
 
-        src_is_relevant = is_relevant_source_file(path=src_path)
-        dest_is_relevant = (
-            is_relevant_source_file(path=dest_path) if dest_path is not None else False
-        )
+        if is_relevant_source_file(src_path):
+            self.coordinator.notify_change(src_path)
+        elif dest_path is not None and is_relevant_source_file(dest_path):
+            self.coordinator.notify_change(dest_path)
 
-        if not src_is_relevant and not dest_is_relevant:
-            return
-
-        self._emit_snapshot()
-
-    def _handle_event(
-        self,
-        event: FileSystemEvent,
-    ) -> None:
+    def _handle_event(self, event: FileSystemEvent) -> None:
         if event.is_directory:
             return
+        self.coordinator.notify_change(Path(str(event.src_path)))
 
-        path = Path(str(event.src_path))
 
-        if not is_relevant_source_file(path=path):
-            return
-
-        self._emit_snapshot()
-
-    def _emit_snapshot(self) -> None:
-        current_snapshot = build_current_snapshot(repo_root=self.repo_root)
-        self.on_snapshot(current_snapshot)
+def recover_watcher_state(
+    repo_root: Path,
+    state_store: SourceStateStore,
+    coordinator: WatchBatchCoordinator,
+    on_snapshot_ready: Callable[[dict[str, Any]], None],
+    snapshot_builder: SnapshotBuilder = build_current_snapshot,
+) -> None:
+    """Recover interrupted work and detect changes missed while stopped."""
+    del repo_root, state_store, on_snapshot_ready, snapshot_builder
+    coordinator.recover_current_state()
 
 
 def watch_project(
     repo_root: Path,
-    on_snapshot: SnapshotHandler,
+    ingestion_key: str,
+    backend_url: str,
+    *,
+    quiet_period: float = 0.3,
+    max_upload_batch_size: int = 10,
+    upload_retry_delay: float = 5.0,
+    on_error: ErrorHandler | None = None,
 ) -> None:
-    """
-    Watch repo_root and emit a new snapshot when relevant source files change.
-    """
-    print("starting watcher")
-    repo_root = repo_root.resolve()
-    event_handler = SourceChangeHandler(
-        repo_root=repo_root,
-        on_snapshot=on_snapshot,
-    )
-    stop_event = Event()
-    observer = Observer()
-    observer.schedule(
-        event_handler,
-        path=str(repo_root),
-        recursive=True,
-    )
-    observer.start()
+    """Watch a repository, durably queue snapshots, and batch-upload them."""
+    root = repo_root.resolve()
+    error_handler = on_error or (lambda error: print(str(error)))
+    watcher_lock = RepositoryWatcherLock(root)
 
-    try:
-        stop_event.wait()
-    except KeyboardInterrupt:
-        observer.stop()
+    with watcher_lock:
+        state_store = SourceStateStore(root)
+        uploader = SnapshotBatchUploader(
+            state_store=state_store,
+            backend_url=backend_url,
+            ingestion_key=ingestion_key,
+            max_batch_size=max_upload_batch_size,
+            retry_delay=upload_retry_delay,
+            on_error=error_handler,
+        )
+        coordinator = WatchBatchCoordinator(
+            repo_root=root,
+            state_store=state_store,
+            snapshot_builder=build_current_snapshot,
+            on_snapshot_ready=uploader.trigger,
+            quiet_period=quiet_period,
+            build_retry_delay=upload_retry_delay,
+            on_error=error_handler,
+        )
+        observer = Observer()
+        observer_scheduled = False
+        observer_started = False
+        stop_event = Event()
 
-    observer.join()
+        try:
+            coordinator.prepare_recovery()
+            observer.schedule(
+                SourceChangeHandler(coordinator),
+                path=str(root),
+                recursive=True,
+            )
+            observer_scheduled = True
+            observer.start()
+            observer_started = True
+            coordinator.start_recovery()
+            uploader.start()
+            stop_event.wait()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if observer_scheduled:
+                observer.stop()
+            if observer_started or observer.is_alive():
+                observer.join()
+            coordinator.close()
+            uploader.stop()

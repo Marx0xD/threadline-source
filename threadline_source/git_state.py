@@ -37,7 +37,14 @@ def get_head_commit(repo_root: Path) -> str:
 def get_git_status_porcelain(repo_root: Path) -> str:
     return run_git_command(
         cwd=repo_root,
-        args=["status", "--porcelain"],
+        args=[
+            "status",
+            "--porcelain",
+            "--",
+            ".",
+            ":(exclude).threadline",
+            ":(exclude).threadline/**",
+        ],
     )
 
 

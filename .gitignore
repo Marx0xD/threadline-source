@@ -15,3 +15,7 @@ build/
 .threadline.yml
 tree-syntax.md
 tests/fixtures/
+.env
+.env.*
+!.env.example
+*.diff
