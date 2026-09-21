@@ -64,6 +64,7 @@ class CurrentSourceVersion(BaseModel):
     source_version_key: UUID
     snapshot_hash: str | None = None
     status: Literal["pending", "confirmed"]
+    files: list[SourceFilePayload] = Field(default_factory=list)
 
 
 class ConfirmedSourceVersion(BaseModel):

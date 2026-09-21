@@ -7,6 +7,11 @@ from typing import Any, Callable
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from threadline_source.exact_source import ExactSourceReader
+from threadline_source.exact_source_websocket import (
+    ExactSourceWebSocketClient,
+    ExactSourceWebSocketService,
+)
 from threadline_source.filters import is_relevant_source_file
 from threadline_source.indexer import index_project
 from threadline_source.snapshot import build_source_snapshot
@@ -78,6 +83,8 @@ def watch_project(
     quiet_period: float = 0.3,
     max_upload_batch_size: int = 10,
     upload_retry_delay: float = 5.0,
+    exact_source_websocket_url: str | None = None,
+    max_exact_source_read_lines: int = 200,
     on_error: ErrorHandler | None = None,
 ) -> None:
     """Watch a repository, durably queue snapshots, and batch-upload them."""
@@ -87,6 +94,21 @@ def watch_project(
 
     with watcher_lock:
         state_store = SourceStateStore(root)
+        exact_source_service: ExactSourceWebSocketService | None = None
+        if exact_source_websocket_url is not None:
+            reader = ExactSourceReader(
+                repo_root=root,
+                state_store=state_store,
+                max_read_length=max_exact_source_read_lines,
+            )
+            exact_source_service = ExactSourceWebSocketService(
+                ExactSourceWebSocketClient(
+                    url=exact_source_websocket_url,
+                    ingestion_key=ingestion_key,
+                    reader=reader,
+                ),
+                on_error=error_handler,
+            )
         uploader = SnapshotBatchUploader(
             state_store=state_store,
             backend_url=backend_url,
@@ -121,6 +143,8 @@ def watch_project(
             observer_started = True
             coordinator.start_recovery()
             uploader.start()
+            if exact_source_service is not None:
+                exact_source_service.start()
             stop_event.wait()
         except KeyboardInterrupt:
             pass
@@ -129,5 +153,7 @@ def watch_project(
                 observer.stop()
             if observer_started or observer.is_alive():
                 observer.join()
+            if exact_source_service is not None:
+                exact_source_service.stop()
             coordinator.close()
             uploader.stop()

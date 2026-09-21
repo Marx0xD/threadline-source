@@ -140,8 +140,10 @@ def watch(
             quiet_period=config.watch_quiet_period_seconds,
             max_upload_batch_size=config.max_upload_batch_size,
             upload_retry_delay=config.upload_retry_seconds,
+            exact_source_websocket_url=config.exact_source_websocket_url,
+            max_exact_source_read_lines=config.max_exact_source_read_lines,
             on_error=lambda error: typer.echo(
-                f"Snapshot upload failed: {error}",
+                f"Threadline source error: {error}",
                 err=True,
             ),
         )

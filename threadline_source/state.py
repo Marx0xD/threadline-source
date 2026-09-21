@@ -61,7 +61,22 @@ class SourceStateStore:
         with self._lock:
             if self._state.current is None:
                 return None
-            return self._state.current.model_copy(deep=True)
+            current = self._state.current.model_copy(deep=True)
+            if not current.files and current.snapshot_hash is not None:
+                queued = next(
+                    (
+                        item
+                        for item in self._state.pending_uploads
+                        if item.source_version_key == current.source_version_key
+                        and item.snapshot_hash == current.snapshot_hash
+                    ),
+                    None,
+                )
+                if queued is not None:
+                    current.files = [
+                        file.model_copy(deep=True) for file in queued.files
+                    ]
+            return current
 
     def create_pending_key(self, source_version_key: UUID | str | None = None) -> str:
         key = UUID(str(source_version_key)) if source_version_key else uuid4()
@@ -103,6 +118,7 @@ class SourceStateStore:
             if current is not None and current.source_version_key == key:
                 current.snapshot_hash = item.snapshot_hash
                 current.status = "pending"
+                current.files = [file.model_copy(deep=True) for file in item.files]
             self._write_locked()
             return item.model_dump(mode="json")
 
