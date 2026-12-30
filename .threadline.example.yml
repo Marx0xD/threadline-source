@@ -1,0 +1,6 @@
+# Reference for the CLI settings. Export the corresponding THREADLINE_* variables.
+project_key: "replace-with-your-project-ingestion-key"
+backend_url: "http://localhost:8000/api/v1"
+watch_quiet_period_seconds: 0.3
+max_upload_batch_size: 10
+upload_retry_seconds: 5.0
